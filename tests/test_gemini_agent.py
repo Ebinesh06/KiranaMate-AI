@@ -279,19 +279,114 @@ class GeminiAgentTests(IsolatedAsyncioTestCase):
 
         self.assertTrue(all(TEST_API_KEY not in entry for entry in captured.output))
 
+    async def test_gemini_request_retries_503_then_succeeds(self):
+        response = _gemini_response(_text_part("Recovered."))
+        generate_content = AsyncMock(
+            side_effect=[
+                ServerError(503, {"error": {"message": TEST_API_KEY}}),
+                response,
+            ]
+        )
+        async_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with (
+            patch.object(agent.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            patch.object(agent.random, "uniform", return_value=0.05),
+            self.assertLogs(agent.logger, level="WARNING") as captured,
+        ):
+            result = await agent._generate_gemini_content(
+                async_client,
+                "gemini-test-model",
+                [],
+                agent.types.GenerateContentConfig(),
+                1,
+            )
+
+        self.assertIs(result, response)
+        self.assertEqual(generate_content.await_count, 2)
+        sleep.assert_awaited_once_with(0.3)
+        self.assertIn("attempt=2/3", captured.output[0])
+        self.assertNotIn(TEST_API_KEY, "\n".join(captured.output))
+
+    async def test_gemini_request_stops_after_three_503_attempts(self):
+        generate_content = AsyncMock(
+            side_effect=[
+                ServerError(503, {"error": {"message": "high demand"}})
+                for _ in range(3)
+            ]
+        )
+        async_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with (
+            patch.object(agent.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            patch.object(agent.random, "uniform", return_value=0.05),
+            self.assertLogs(agent.logger, level="WARNING") as captured,
+        ):
+            with self.assertRaises(ServerError):
+                await agent._generate_gemini_content(
+                    async_client,
+                    "gemini-test-model",
+                    [],
+                    agent.types.GenerateContentConfig(),
+                    1,
+                )
+
+        self.assertEqual(generate_content.await_count, 3)
+        self.assertEqual(
+            [call.args[0] for call in sleep.await_args_list],
+            [0.3, 0.55],
+        )
+        self.assertEqual(len(captured.output), 2)
+        self.assertIn("attempt=2/3", captured.output[0])
+        self.assertIn("attempt=3/3", captured.output[1])
+
+    async def test_gemini_request_does_not_retry_non_503_api_errors(self):
+        error = ServerError(429, {"error": {"message": "quota exceeded"}})
+        generate_content = AsyncMock(
+            side_effect=[error, _gemini_response(_text_part("Unexpected retry."))]
+        )
+        async_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+        sleep = AsyncMock()
+
+        with (
+            patch.object(agent.asyncio, "sleep", sleep),
+            self.assertRaises(ServerError),
+        ):
+            await agent._generate_gemini_content(
+                async_client,
+                "gemini-test-model",
+                [],
+                agent.types.GenerateContentConfig(),
+                1,
+            )
+
+        self.assertEqual(generate_content.await_count, 1)
+        sleep.assert_not_awaited()
+
     async def test_sdk_server_error_logs_status_and_redacted_provider_message(self):
         error = ServerError(
             503,
             {"error": {"message": f"Temporary outage; key={TEST_API_KEY}"}},
         )
 
-        with self.assertLogs(agent.logger, level="ERROR") as captured:
+        with (
+            self.assertLogs(agent.logger, level="ERROR") as captured,
+            patch.object(agent.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            patch.object(agent.random, "uniform", return_value=0),
+        ):
             with self.assertRaisesRegex(
                 RuntimeError,
                 "Gemini API request failed \\(ServerError\\)",
             ):
                 await self._run_gemini(error=error)
 
+        self.assertEqual(sleep.await_count, 2)
         log_entry = "\n".join(captured.output)
         self.assertIn("error_type=ServerError", log_entry)
         self.assertIn("status_code=503", log_entry)

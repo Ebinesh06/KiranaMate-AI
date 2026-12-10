@@ -1,7 +1,9 @@
 
+import asyncio
 import json
 import logging
 import os
+import random
 import re
 from typing import Any
 
@@ -19,6 +21,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 OLLAMA_MODEL_NAME = "qwen3:4b"
+GEMINI_REQUEST_MAX_ATTEMPTS = 3
+GEMINI_RETRY_BASE_DELAY_SECONDS = 0.25
+GEMINI_RETRY_MAX_DELAY_SECONDS = 1.0
+GEMINI_RETRY_JITTER_SECONDS = 0.1
 
 
 def _safe_gemini_error_message(exc: Exception) -> str:
@@ -40,6 +46,50 @@ def _safe_gemini_error_message(exc: Exception) -> str:
     )
     message = re.sub(r"[\r\n\t]+", " ", message)
     return message[:500] or "No safe provider message available."
+
+
+async def _generate_gemini_content(
+    async_client: Any,
+    model: str,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    turn_number: int,
+) -> Any:
+    attempt = 1
+    while True:
+        try:
+            return await async_client.models.generate_content(
+                model=model,
+                contents=list(contents),
+                config=config,
+            )
+        except Exception as exc:
+            if (
+                not isinstance(exc, APIError)
+                or exc.code != 503
+                or attempt >= GEMINI_REQUEST_MAX_ATTEMPTS
+            ):
+                raise
+
+            exponential_delay = min(
+                GEMINI_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+                GEMINI_RETRY_MAX_DELAY_SECONDS,
+            )
+            delay = min(
+                exponential_delay + random.uniform(0, GEMINI_RETRY_JITTER_SECONDS),
+                GEMINI_RETRY_MAX_DELAY_SECONDS,
+            )
+            logger.warning(
+                "Retrying Gemini request model=%s turn=%d attempt=%d/%d "
+                "status_code=503 delay_seconds=%.2f",
+                model,
+                turn_number,
+                attempt + 1,
+                GEMINI_REQUEST_MAX_ATTEMPTS,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            attempt += 1
 
 
 def get_active_ai_config() -> tuple[str, str]:
@@ -559,10 +609,12 @@ async def _run_gemini_agent(
 
             for turn_number in range(1, max_turns + 1):
                 try:
-                    response = await async_client.models.generate_content(
-                        model=model,
-                        contents=list(contents),
-                        config=config,
+                    response = await _generate_gemini_content(
+                        async_client,
+                        model,
+                        contents,
+                        config,
+                        turn_number,
                     )
                 except Exception as exc:
                     status_code = getattr(exc, "code", None)
