@@ -1,6 +1,11 @@
 import { products as presentationProducts } from "./data/products.js";
 
-export const API_BASE_URL = "http://127.0.0.1:8000";
+const LOCAL_API_BASE_URL = "http://127.0.0.1:8000";
+const configuredApiBaseUrl = (import.meta.env.VITE_API_URL || "").trim();
+
+export const API_BASE_URL = (configuredApiBaseUrl || LOCAL_API_BASE_URL)
+  .replace(/\/+$/, "")
+  .replace(/\/api$/i, "");
 
 const presentationImages = {
   "Instant Food": presentationProducts.find(
@@ -33,8 +38,9 @@ export function mapInventoryProduct(product) {
 
 export async function apiRequest(path, options = {}, fallbackMessage = "The request failed.") {
   let response;
+  const apiPath = path.startsWith("/") ? path : `/${path}`;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, options);
+    response = await fetch(`${API_BASE_URL}${apiPath}`, options);
   } catch (error) {
     if (error.name === "AbortError") throw error;
     throw new Error(`Could not connect to the backend at ${API_BASE_URL}.`, {

@@ -1,4 +1,6 @@
+import os
 import logging
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query
@@ -8,18 +10,45 @@ from pydantic import BaseModel, Field
 from services.agent import get_active_ai_config, run_order_agent
 from services.mcp_hub import KiranaMCPHub, call_single_mcp_tool
 from services.whatsapp_service import notify_confirmed_order
+from database.db import init_db
 
 logger = logging.getLogger(__name__)
+
+
+DEFAULT_CORS_ORIGINS = (
+    "https://frontend-1tx9.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
+
+
+def _cors_origins() -> list[str]:
+    configured = os.getenv("CORS_ORIGINS")
+    values = configured.split(",") if configured else DEFAULT_CORS_ORIGINS
+    origins = [origin.strip().rstrip("/") for origin in values if origin.strip()]
+    if not origins:
+        origins = list(DEFAULT_CORS_ORIGINS)
+    if "*" in origins:
+        raise ValueError("CORS_ORIGINS must not contain '*' when credentials are enabled.")
+    return origins
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="Kirana Store Agent API",
     description="MCP-powered intelligent kirana store assistant",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

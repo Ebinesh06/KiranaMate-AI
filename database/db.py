@@ -1,8 +1,21 @@
 
+import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "kirana.db"
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DEFAULT_DB_PATH = Path(__file__).parent / "kirana.db"
+
+
+def _database_path_from_env() -> Path:
+    configured_path = os.getenv("DATABASE_PATH", "").strip()
+    return Path(configured_path).expanduser() if configured_path else DEFAULT_DB_PATH
+
+
+DB_PATH = _database_path_from_env()
 
 # Fixed hackathon MVP rules
 CUSTOMER_POINTS_PER_100 = 5
@@ -13,6 +26,7 @@ SHOPKEEPER_ID = "S001"
 
 
 def get_connection():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH, timeout=10.0)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")

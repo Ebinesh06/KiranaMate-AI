@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
+from database.db import DB_PATH
 from mcp import Client, StdioServerParameters
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -51,6 +52,7 @@ class KiranaMCPHub:
                 params = StdioServerParameters(
                     command=sys.executable,
                     args=["-m", module_name],
+                    env={"DATABASE_PATH": str(DB_PATH)},
                     cwd=str(ROOT_DIR),
                 )
                 client = await self._stack.enter_async_context(Client(params))
@@ -96,6 +98,7 @@ async def call_single_mcp_tool(domain: str, tool_name: str, arguments: dict[str,
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", SERVER_MODULES[domain]],
+        env={"DATABASE_PATH": str(DB_PATH)},
         cwd=str(ROOT_DIR),
     )
     async with Client(params) as client:
