@@ -1,5 +1,5 @@
 import os
-import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -9,11 +9,7 @@ from pydantic import BaseModel, Field
 
 from services.agent import get_active_ai_config, run_order_agent
 from services.mcp_hub import KiranaMCPHub, call_single_mcp_tool
-from services.whatsapp_service import notify_confirmed_order
-from database.db import init_db
-
-logger = logging.getLogger(__name__)
-
+from database.db import get_connection, init_db
 
 DEFAULT_CORS_ORIGINS = (
     "https://frontend-1tx9.vercel.app",
@@ -68,6 +64,13 @@ class OrderRequest(BaseModel):
     items: list[OrderItemRequest] | None = None
 
 
+class ProductCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    category: str = Field(min_length=1, max_length=80)
+    price: float = Field(gt=0, allow_inf_nan=False, strict=True)
+    stock: int = Field(ge=0, strict=True)
+
+
 class ConfirmOrderRequest(BaseModel):
     customer_approved: bool = False
 
@@ -93,6 +96,37 @@ async def inventory(query: str = Query(default="", description="Optional product
     if "error" in result:
         raise HTTPException(status_code=500, detail=result["error"])
     return result
+
+
+@app.post("/api/inventory", status_code=201)
+def add_inventory_product(product: ProductCreateRequest):
+    name = product.name.strip()
+    category = product.category.strip()
+    if not name or not category:
+        raise HTTPException(status_code=422, detail="Product name and category are required.")
+
+    conn = get_connection()
+    try:
+        cursor = conn.execute(
+            "INSERT INTO products (name, category, price, stock) VALUES (?, ?, ?, ?)",
+            (name, category, product.price, product.stock),
+        )
+        created = conn.execute(
+            "SELECT id, name, category, price, stock FROM products WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+        conn.commit()
+        return {"created": True, "product": dict(created)}
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        if "UNIQUE constraint failed: products.name" in str(exc):
+            raise HTTPException(
+                status_code=409,
+                detail="A product with this name already exists.",
+            ) from exc
+        raise HTTPException(status_code=400, detail="Product could not be saved.") from exc
+    finally:
+        conn.close()
 
 
 @app.get("/api/customers/{customer_id}")
@@ -130,6 +164,90 @@ async def get_order(order_id: str):
 @app.get("/api/shopkeeper/rewards")
 async def shopkeeper_rewards():
     return await call_single_mcp_tool("billing", "get_shopkeeper_rewards", {})
+
+
+@app.get("/api/shopkeeper/orders")
+def shopkeeper_orders():
+    """Return persisted orders for the demo shopkeeper view; no role authorization is applied."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT o.id, o.customer_id, c.name AS customer_name, c.phone AS customer_phone,
+                   o.total, o.status, o.created_at,
+                   oi.id AS item_id, oi.product_id, p.name AS product_name,
+                   oi.quantity, oi.unit_price
+            FROM orders o
+            LEFT JOIN customers c ON c.id = o.customer_id
+            LEFT JOIN order_items oi ON oi.order_id = o.id
+            LEFT JOIN products p ON p.id = oi.product_id
+            ORDER BY o.created_at DESC, o.rowid DESC, oi.id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    orders_by_id = {}
+    for row in rows:
+        order = orders_by_id.get(row["id"])
+        if order is None:
+            order = {
+                "id": row["id"],
+                "customer_id": row["customer_id"],
+                "customer_name": row["customer_name"],
+                "customer_phone": row["customer_phone"],
+                "total": float(row["total"]),
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "items": [],
+            }
+            orders_by_id[row["id"]] = order
+        if row["item_id"] is not None:
+            quantity = int(row["quantity"])
+            unit_price = float(row["unit_price"])
+            order["items"].append(
+                {
+                    "product_id": row["product_id"],
+                    "product_name": row["product_name"],
+                    "quantity": quantity,
+                    "unit_price": unit_price,
+                    "line_total": round(quantity * unit_price, 2),
+                }
+            )
+
+    orders = list(orders_by_id.values())
+    return {"count": len(orders), "orders": orders}
+
+
+def _raise_shopkeeper_action_error(result: dict[str, Any], action: str) -> None:
+    error = result.get("error", f"Could not {action} this order.")
+    if "not found" in error.lower():
+        raise HTTPException(status_code=404, detail=result)
+    if (
+        result.get("invalid_transition")
+        or result.get("duplicate")
+        or "insufficient stock" in error.lower()
+    ):
+        raise HTTPException(status_code=409, detail=result)
+    raise HTTPException(status_code=400, detail=result)
+
+
+@app.post("/api/shopkeeper/orders/{order_id}/accept")
+async def shopkeeper_accept_order(order_id: str):
+    """Demo-only write operation; no backend role authorization is applied."""
+    result = await call_single_mcp_tool("billing", "accept_order", {"order_id": order_id})
+    if not result.get("accepted"):
+        _raise_shopkeeper_action_error(result, "accept")
+    return result
+
+
+@app.post("/api/shopkeeper/orders/{order_id}/reject")
+async def shopkeeper_reject_order(order_id: str):
+    """Demo-only write operation; no backend role authorization is applied."""
+    result = await call_single_mcp_tool("billing", "reject_order", {"order_id": order_id})
+    if not result.get("rejected"):
+        _raise_shopkeeper_action_error(result, "reject")
+    return result
 
 
 @app.post("/api/order")
@@ -195,18 +313,17 @@ async def confirm_order_endpoint(
         "confirm_order",
         {"order_id": order_id, "customer_approved": True},
     )
-    if not result.get("confirmed"):
-        err = result.get("error", "Order confirmation failed.")
+    if not result.get("approved"):
+        err = result.get("error", "Customer approval failed.")
         if "not found" in err.lower():
             raise HTTPException(status_code=404, detail=result)
-        if result.get("duplicate"):
+        if result.get("invalid_transition"):
             raise HTTPException(status_code=409, detail=result)
         raise HTTPException(status_code=400, detail=result)
-    try:
-        result["whatsapp_notification"] = await notify_confirmed_order(result)
-    except Exception:
-        logger.exception("WhatsApp notification processing failed for confirmed order %s", order_id)
-        result["whatsapp_notification"] = {"status": "unavailable", "simulated": False}
+
+    order = result["order"]
+    result["status"] = str(order["status"]).lower()
+    result["confirmed"] = order["status"] == "CONFIRMED"
     return result
 
 

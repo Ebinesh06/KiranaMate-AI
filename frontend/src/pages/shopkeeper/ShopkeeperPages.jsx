@@ -29,37 +29,6 @@ import DashboardHeader from "../../components/shopkeeper/DashboardHeader.jsx";
 // INITIAL DATA
 // --------------------------------------------------
 
-const initialOrders = [
-  {
-    id: "ORD-1024",
-    name: "Rahul Sharma",
-    amount: 245,
-    status: "Completed",
-    date: "Today, 10:30 AM",
-  },
-  {
-    id: "ORD-1023",
-    name: "Priya Kumar",
-    amount: 580,
-    status: "Processing",
-    date: "Today, 10:15 AM",
-  },
-  {
-    id: "ORD-1022",
-    name: "Arjun Nair",
-    amount: 125,
-    status: "Completed",
-    date: "Today, 9:45 AM",
-  },
-  {
-    id: "ORD-1021",
-    name: "Sneha Rao",
-    amount: 390,
-    status: "Pending",
-    date: "Today, 9:20 AM",
-  },
-];
-
 const initialSuppliers = [
   {
     id: 1,
@@ -152,8 +121,12 @@ function Panel({ children, className = "" }) {
 function Status({ value }) {
   const styles = {
     Completed: "bg-[#E4EBDD] text-[#557342]",
+    CONFIRMED: "bg-[#E4EBDD] text-[#557342]",
     Processing: "bg-[#F2E8D5] text-[#946C2F]",
+    AWAITING_SHOPKEEPER: "bg-[#F2E8D5] text-[#946C2F]",
     Pending: "bg-[#F0E1D9] text-[#965132]",
+    PENDING: "bg-[#F0E1D9] text-[#965132]",
+    REJECTED: "bg-[#F0E1D9] text-[#965132]",
     Active: "bg-[#E4EBDD] text-[#557342]",
     New: "bg-[#F2E8D5] text-[#946C2F]",
   };
@@ -204,6 +177,9 @@ export function Inventory() {
   const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState("");
   const [showForm, setShowForm] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [saveSuccess, setSaveSuccess] = useState("");
 
   const [form, setForm] = useState({
     name: "",
@@ -248,41 +224,62 @@ export function Inventory() {
     (product) => product.stock <= product.minimumStock
   );
 
-  const addProduct = (e) => {
+  const addProduct = async (e) => {
     e.preventDefault();
+    setSaveError("");
+    setSaveSuccess("");
 
+    const name = form.name.trim();
+    const price = Number(form.price);
+    const stock = Number(form.stock);
     if (
-      !form.name.trim() ||
-      Number(form.price) <= 0 ||
-      Number(form.stock) < 0
+      !name ||
+      !form.price.trim() ||
+      !Number.isFinite(price) ||
+      price <= 0 ||
+      !form.stock.trim() ||
+      !Number.isInteger(stock) ||
+      stock < 0
     ) {
+      setSaveError("Enter a product name, a price above zero, and a whole-number stock quantity.");
       return;
     }
 
-    const newProduct = {
-      id: Date.now(),
-      name: form.name.trim(),
-      category: form.category,
-      price: Number(form.price),
-      stock: Number(form.stock),
-      supplier: form.supplier,
-      minimumStock: 20,
-      unit: "Unit",
-      image: "",
-      localDemo: true,
-    };
+    setSavingProduct(true);
+    try {
+      const result = await apiRequest(
+        "/api/inventory",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            category: form.category,
+            price,
+            stock,
+          }),
+        },
+        "Could not save this product."
+      );
+      if (!result.created || !result.product) {
+        throw new Error("The backend did not confirm the product was saved.");
+      }
 
-    setItems((old) => [...old, newProduct]);
-
-    setForm({
-      name: "",
-      category: "Snacks",
-      price: "",
-      stock: "",
-      supplier: "Metro Food Supplies",
-    });
-
-    setShowForm(false);
+      setForm({
+        name: "",
+        category: "Snacks",
+        price: "",
+        stock: "",
+        supplier: "Metro Food Supplies",
+      });
+      setShowForm(false);
+      setSaveSuccess(`${result.product.name} was added to the shared inventory.`);
+      setRefresh((current) => current + 1);
+    } catch (error) {
+      setSaveError(error.message || "Could not save this product.");
+    } finally {
+      setSavingProduct(false);
+    }
   };
 
   const changeStock = (id, amount) => {
@@ -343,13 +340,19 @@ Kindly process this reorder request at the earliest.`;
     >
       <Panel className="mb-5">
         <p className="text-xs font-semibold uppercase tracking-wider text-[#965132]">
-          Live inventory · read-only backend data
+          Live inventory · shared backend data
         </p>
         <p className="mt-2 text-sm text-[#777568]">
-          Product, price and stock values load from the backend. Add, stock,
-          and delete controls are local demo only and are not saved. Supplier
-          names and the 20-unit low-stock threshold are sample metadata.
+          Product, price and stock values load from the backend. New products
+          are saved to the shared catalog; stock adjustments and deletion
+          remain local demo controls. Supplier names and the 20-unit
+          low-stock threshold are sample metadata.
         </p>
+        {saveSuccess && (
+          <p role="status" className="mt-3 text-sm text-[#557342]">
+            {saveSuccess}
+          </p>
+        )}
         {loading && (
           <p className="mt-3 text-xs text-[#777568]">Loading live inventory...</p>
         )}
@@ -516,6 +519,7 @@ Kindly process this reorder request at the earliest.`;
             <input
               required
               min="0.01"
+              step="0.01"
               type="number"
               placeholder="Price (₹)"
               value={form.price}
@@ -528,6 +532,7 @@ Kindly process this reorder request at the earliest.`;
             <input
               required
               min="0"
+              step="1"
               type="number"
               placeholder="Stock quantity"
               value={form.stock}
@@ -536,6 +541,12 @@ Kindly process this reorder request at the earliest.`;
               }
               className="rounded-lg border border-[#DED7C8] bg-white px-3 py-3 text-sm"
             />
+
+            {saveError && (
+              <p role="alert" className="text-sm text-[#965132] sm:col-span-2 lg:col-span-3">
+                {saveError}
+              </p>
+            )}
 
             <select
               value={form.supplier}
@@ -551,8 +562,11 @@ Kindly process this reorder request at the earliest.`;
               ))}
             </select>
 
-            <button className="rounded-lg bg-[#965132] px-4 py-3 text-sm font-semibold text-white">
-              Save product
+            <button
+              disabled={savingProduct}
+              className="rounded-lg bg-[#965132] px-4 py-3 text-sm font-semibold text-white disabled:opacity-50"
+            >
+              {savingProduct ? "Saving..." : "Save product"}
             </button>
           </form>
         </Panel>
@@ -649,11 +663,82 @@ Kindly process this reorder request at the earliest.`;
 // --------------------------------------------------
 
 export function Orders() {
-  const [list, setList] = useState(initialOrders);
+  const [list, setList] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(true);
+  const [ordersError, setOrdersError] = useState("");
+  const [ordersRefresh, setOrdersRefresh] = useState(0);
+  const [decisionInProgress, setDecisionInProgress] = useState("");
+  const [decisionError, setDecisionError] = useState("");
+  const [decisionMessage, setDecisionMessage] = useState("");
   const [lookupId, setLookupId] = useState("");
   const [liveOrder, setLiveOrder] = useState(null);
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupError, setLookupError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let fetching = false;
+
+    const refreshOrders = async () => {
+      if (fetching) return;
+      fetching = true;
+      try {
+        const data = await apiRequest(
+          "/api/shopkeeper/orders",
+          { cache: "no-store" },
+          "Could not load live orders."
+        );
+        if (!Array.isArray(data.orders)) {
+          throw new Error("The backend returned an invalid orders list.");
+        }
+        if (active) {
+          setList(data.orders);
+          setOrdersError("");
+        }
+      } catch (error) {
+        if (active) {
+          setOrdersError(error.message || "Could not load live orders.");
+        }
+      } finally {
+        fetching = false;
+        if (active) setOrdersLoading(false);
+      }
+    };
+
+    void refreshOrders();
+    const intervalId = window.setInterval(refreshOrders, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [ordersRefresh]);
+
+  const decideOrder = async (orderId, action) => {
+    if (decisionInProgress) return;
+    setDecisionInProgress(`${orderId}:${action}`);
+    setDecisionError("");
+    setDecisionMessage("");
+    try {
+      const result = await apiRequest(
+        `/api/shopkeeper/orders/${encodeURIComponent(orderId)}/${action}`,
+        { method: "POST" },
+        `Could not ${action} this order.`
+      );
+      if (action === "accept" ? result.accepted !== true : result.rejected !== true) {
+        throw new Error(result.error || `The order was not ${action}ed.`);
+      }
+      setDecisionMessage(
+        action === "accept"
+          ? `Order ${orderId} accepted. Stock and rewards were finalized.`
+          : `Order ${orderId} rejected. Stock and rewards were unchanged.`
+      );
+      setOrdersRefresh((current) => current + 1);
+    } catch (error) {
+      setDecisionError(error.message || `Could not ${action} this order.`);
+    } finally {
+      setDecisionInProgress("");
+    }
+  };
 
   const lookupOrder = async (event) => {
     event.preventDefault();
@@ -680,36 +765,17 @@ export function Orders() {
     }
   };
 
-  const advance = (id) => {
-    setList((old) =>
-      old.map((order) =>
-        order.id === id
-          ? {
-              ...order,
-              status:
-                order.status === "Pending"
-                  ? "Processing"
-                  : order.status === "Processing"
-                  ? "Completed"
-                  : "Completed",
-            }
-          : order
-      )
-    );
-  };
-
   return (
     <Shell
       title="Orders"
-      subtitle="Review incoming orders and update their fulfilment status."
+      subtitle="Live customer orders from the backend. Access control is demo-only."
     >
       <Panel className="mb-5">
         <h2 className="font-serif text-xl text-[#2C361D]">
           Look up a live order
         </h2>
         <p className="mt-1 text-xs text-[#777568]">
-          Search requires a specific backend order ID. The sample list below
-          is not loaded from the backend.
+          Orders below refresh automatically every five seconds.
         </p>
         <form onSubmit={lookupOrder} className="mt-4 flex flex-col gap-3 sm:flex-row">
           <input
@@ -773,30 +839,46 @@ export function Orders() {
         <Panel>
           <Clock className="mb-3 text-[#946C2F]" />
           <p className="font-serif text-3xl text-[#2C361D]">
-            {list.filter((o) => o.status === "Pending").length}
+            {list.filter((order) => ["PENDING", "AWAITING_SHOPKEEPER"].includes(String(order.status).toUpperCase())).length}
           </p>
           <p className="text-xs text-[#777568]">Pending orders</p>
         </Panel>
-
         <Panel>
           <CheckCircle className="mb-3 text-[#557342]" />
           <p className="font-serif text-3xl text-[#2C361D]">
-            {list.filter((o) => o.status === "Completed").length}
+            {list.filter((order) => String(order.status).toUpperCase() === "CONFIRMED").length}
           </p>
-          <p className="text-xs text-[#777568]">Completed orders</p>
+          <p className="text-xs text-[#777568]">Confirmed orders</p>
         </Panel>
       </div>
       <p className="mb-3 text-[10px] font-semibold uppercase tracking-wider text-[#97916D]">
-        Sample order counts · not live backend totals
+        Live order counts · shared backend database
       </p>
+
+      {ordersError && (
+        <p role="alert" className="mb-3 rounded-lg bg-[#F0E1D9] px-4 py-3 text-sm text-[#965132]">
+          {ordersError} {list.length > 0 ? "Showing the last successful results." : ""}
+        </p>
+      )}
+
+      {decisionError && (
+        <p role="alert" className="mb-3 rounded-lg bg-[#F0E1D9] px-4 py-3 text-sm text-[#965132]">
+          {decisionError}
+        </p>
+      )}
+      {decisionMessage && (
+        <p role="status" className="mb-3 rounded-lg bg-[#E7EBDD] px-4 py-3 text-sm text-[#2C361D]">
+          {decisionMessage}
+        </p>
+      )}
 
       <Panel className="p-0">
         <div className="border-b border-[#E5DFD2] p-5">
           <h2 className="font-serif text-xl text-[#2C361D]">
-            Sample customer orders
+            Customer orders
           </h2>
           <p className="mt-1 text-xs text-[#97916D]">
-            DEMO DATA · status changes are local only
+            Live database data · decisions are available after customer approval
           </p>
         </div>
 
@@ -804,43 +886,89 @@ export function Orders() {
           headers={[
             "Order ID",
             "Customer",
+            "Items",
             "Date",
             "Amount",
             "Status",
-            "Action",
+            "Actions",
           ]}
         >
-          {list.map((order) => (
-            <tr key={order.id}>
-              <td className="px-4 py-4 font-semibold">
-                {order.id}
-              </td>
-
-              <td className="px-4 py-4">{order.name}</td>
-
-              <td className="px-4 py-4 text-xs text-[#777568]">
-                {order.date}
-              </td>
-
-              <td className="px-4 py-4 font-semibold">
-                ₹{order.amount}
-              </td>
-
-              <td className="px-4 py-4">
-                <Status value={order.status} />
-              </td>
-
-              <td className="px-4 py-4">
-                <button
-                  onClick={() => advance(order.id)}
-                  disabled={order.status === "Completed"}
-                  className="rounded-lg bg-[#2C361D] px-3 py-2 text-xs text-white disabled:opacity-40"
-                >
-                  Advance
-                </button>
+          {ordersLoading && list.length === 0 ? (
+            <tr>
+              <td colSpan={7} className="px-4 py-8 text-center text-sm text-[#777568]">
+                Loading orders…
               </td>
             </tr>
-          ))}
+          ) : ordersError && list.length === 0 ? (
+            <tr>
+              <td colSpan={7} className="px-4 py-8 text-center text-sm text-[#965132]">
+                Orders could not be loaded.
+              </td>
+            </tr>
+          ) : list.length === 0 ? (
+            <tr>
+              <td colSpan={7} className="px-4 py-8 text-center text-sm text-[#777568]">
+                No customer orders yet.
+              </td>
+            </tr>
+          ) : (
+            list.map((order) => (
+              <tr key={order.id}>
+                <td className="px-4 py-4 font-semibold">{order.id}</td>
+                <td className="px-4 py-4">
+                  <div>{order.customer_name || "Customer"}</div>
+                  <div className="text-xs text-[#777568]">
+                    {order.customer_id}
+                    {order.customer_phone ? ` · ${order.customer_phone}` : ""}
+                  </div>
+                </td>
+                <td className="px-4 py-4 text-xs">
+                  {(order.items || []).length > 0 ? (
+                    order.items.map((item, index) => (
+                      <div key={`${item.product_id}-${index}`}>
+                        {item.quantity} × {item.product_name}
+                      </div>
+                    ))
+                  ) : (
+                    <span className="text-[#777568]">No item details</span>
+                  )}
+                </td>
+                <td className="px-4 py-4 text-xs text-[#777568]">
+                  {order.created_at || "—"}
+                </td>
+                <td className="px-4 py-4 font-semibold">
+                  ₹{Number(order.total || 0).toFixed(2)}
+                </td>
+                <td className="px-4 py-4">
+                  <Status value={order.status || "UNKNOWN"} />
+                </td>
+                <td className="px-4 py-4">
+                  {String(order.status).toUpperCase() === "AWAITING_SHOPKEEPER" ? (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={() => decideOrder(order.id, "accept")}
+                        disabled={Boolean(decisionInProgress)}
+                        className="rounded-full bg-[#2C361D] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                      >
+                        {decisionInProgress === `${order.id}:accept` ? "Accepting…" : "Approve"}
+                      </button>
+                      <button
+                        onClick={() => decideOrder(order.id, "reject")}
+                        disabled={Boolean(decisionInProgress)}
+                        className="rounded-full border border-[#965132] px-3 py-1.5 text-xs font-medium text-[#965132] disabled:opacity-50"
+                      >
+                        {decisionInProgress === `${order.id}:reject` ? "Rejecting…" : "Reject"}
+                      </button>
+                    </div>
+                  ) : String(order.status).toUpperCase() === "PENDING" ? (
+                    <span className="text-xs text-[#777568]">Awaiting customer approval</span>
+                  ) : (
+                    <span className="text-xs text-[#777568]">—</span>
+                  )}
+                </td>
+              </tr>
+            ))
+          )}
         </DataTable>
       </Panel>
     </Shell>

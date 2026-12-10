@@ -103,10 +103,11 @@ def get_active_ai_config() -> tuple[str, str]:
     return provider, model
 
 # Keep the LLM toolset focused and non-overlapping across providers.
-# confirm_order and redeem_points are executed via explicit customer endpoints,
-# preventing an LLM from confirming or deducting stock without customer approval.
+# Order approval, shopkeeper decisions, and rewards are handled outside the customer agent.
 AGENT_EXCLUDED_TOOLS = {
     "confirm_order",
+    "accept_order",
+    "reject_order",
     "redeem_points",
     "get_order_status",
     "get_shopkeeper_rewards",

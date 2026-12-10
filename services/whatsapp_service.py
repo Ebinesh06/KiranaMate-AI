@@ -10,6 +10,8 @@ from database.db import ensure_whatsapp_schema, get_connection
 
 logger = logging.getLogger(__name__)
 
+ORDER_CONFIRMED_EVENT = "ORDER_CONFIRMED"
+
 _WHATSAPP_ENV_VARS = (
     "WHATSAPP_MODE",
     "META_WHATSAPP_ACCESS_TOKEN",
@@ -78,6 +80,7 @@ def _duplicate_result(row: sqlite3.Row) -> dict[str, Any]:
 
 def _set_status(
     order_id: str,
+    event_type: str,
     status: str,
     error_code: str | None = None,
     provider_message_id: str | None = None,
@@ -87,9 +90,9 @@ def _set_status(
             """
             UPDATE whatsapp_notifications
             SET status = ?, error_code = ?, provider_message_id = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE order_id = ? AND status = 'sending'
+            WHERE order_id = ? AND event_type = ? AND status = 'sending'
             """,
-            (status, error_code, provider_message_id, order_id),
+            (status, error_code, provider_message_id, order_id, event_type),
         )
 
 
@@ -149,8 +152,12 @@ async def notify_confirmed_order(confirmation: dict[str, Any]) -> dict[str, Any]
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = conn.execute(
-                "SELECT status, provider_message_id FROM whatsapp_notifications WHERE order_id = ?",
-                (order_id,),
+                """
+                SELECT status, provider_message_id
+                FROM whatsapp_notifications
+                WHERE order_id = ? AND event_type = ?
+                """,
+                (order_id, ORDER_CONFIRMED_EVENT),
             ).fetchone()
             if existing is not None:
                 conn.execute("COMMIT")
@@ -190,10 +197,10 @@ async def notify_confirmed_order(confirmation: dict[str, Any]) -> dict[str, Any]
 
             conn.execute(
                 """
-                INSERT INTO whatsapp_notifications (order_id, status, mode, error_code)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO whatsapp_notifications (order_id, event_type, status, mode, error_code)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (order_id, status, db_mode, error_code),
+                (order_id, ORDER_CONFIRMED_EVENT, status, db_mode, error_code),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -231,14 +238,14 @@ async def notify_confirmed_order(confirmation: dict[str, Any]) -> dict[str, Any]
     except httpx.TimeoutException:
         logger.warning("WhatsApp outcome is uncertain for order %s after timeout", order_id)
         try:
-            _set_status(order_id, "uncertain", "timeout")
+            _set_status(order_id, ORDER_CONFIRMED_EVENT, "uncertain", "timeout")
         except sqlite3.Error:
             logger.exception("Could not persist uncertain WhatsApp outcome for order %s", order_id)
         return {"status": "uncertain", "simulated": False}
     except httpx.TransportError:
         logger.warning("WhatsApp outcome is uncertain for order %s after transport failure", order_id)
         try:
-            _set_status(order_id, "uncertain", "transport_error")
+            _set_status(order_id, ORDER_CONFIRMED_EVENT, "uncertain", "transport_error")
         except sqlite3.Error:
             logger.exception("Could not persist uncertain WhatsApp outcome for order %s", order_id)
         return {"status": "uncertain", "simulated": False}
@@ -253,7 +260,7 @@ async def notify_confirmed_order(confirmation: dict[str, Any]) -> dict[str, Any]
         except ValueError:
             pass
         try:
-            _set_status(order_id, "failed", error_code)
+            _set_status(order_id, ORDER_CONFIRMED_EVENT, "failed", error_code)
         except sqlite3.Error:
             logger.exception("Could not persist WhatsApp API failure for order %s", order_id)
         logger.warning("Meta WhatsApp API rejected notification for order %s (%s)", order_id, error_code)
@@ -271,13 +278,17 @@ async def notify_confirmed_order(confirmation: dict[str, Any]) -> dict[str, Any]
     )
     if provider_message_id is None:
         try:
-            _set_status(order_id, "uncertain", "missing_provider_message_id")
+            _set_status(
+                order_id, ORDER_CONFIRMED_EVENT, "uncertain", "missing_provider_message_id"
+            )
         except sqlite3.Error:
             logger.exception("Could not persist uncertain WhatsApp outcome for order %s", order_id)
         return {"status": "uncertain", "simulated": False}
 
     try:
-        _set_status(order_id, "sent", provider_message_id=provider_message_id)
+        _set_status(
+            order_id, ORDER_CONFIRMED_EVENT, "sent", provider_message_id=provider_message_id
+        )
     except sqlite3.Error:
         logger.exception("Meta accepted notification but its status could not be persisted for order %s", order_id)
         return {"status": "uncertain", "simulated": False}

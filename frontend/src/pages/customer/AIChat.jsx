@@ -39,6 +39,7 @@ export default function AIChat() {
   const [chatError, setChatError] = useState("");
   const [pendingApproval, setPendingApproval] = useState(null);
   const [approvalError, setApprovalError] = useState("");
+  const [trackedOrderIds, setTrackedOrderIds] = useState([]);
   const orderRequestInProgress = useRef(false);
 
   useEffect(() => {
@@ -71,6 +72,55 @@ export default function AIChat() {
     loadCatalog();
     return () => controller.abort();
   }, [catalogRefresh]);
+
+  useEffect(() => {
+    if (trackedOrderIds.length === 0) return undefined;
+
+    let active = true;
+    const polling = new Set();
+    const completed = new Set();
+    const refreshStatus = async (orderId) => {
+      if (polling.has(orderId) || completed.has(orderId)) return;
+      polling.add(orderId);
+      try {
+        const data = await apiRequest(
+          `/api/order/${encodeURIComponent(orderId)}`,
+          { cache: "no-store" },
+          "Could not refresh order status."
+        );
+        const status = data.order?.status;
+        if (!active || !["CONFIRMED", "REJECTED"].includes(status)) return;
+
+        completed.add(orderId);
+        setTrackedOrderIds((current) => current.filter((id) => id !== orderId));
+        setMessages((current) => [
+          ...current,
+          {
+            role: "assistant",
+            text:
+              status === "CONFIRMED"
+                ? `The shopkeeper accepted order ${orderId}. Stock and rewards have now been finalized.`
+                : `The shopkeeper rejected order ${orderId}. Stock and rewards were not changed.`,
+          },
+        ]);
+      } catch (error) {
+        if (active) {
+          setChatError(error.message || "Could not refresh order status.");
+        }
+      } finally {
+        polling.delete(orderId);
+      }
+    };
+
+    trackedOrderIds.forEach((orderId) => void refreshStatus(orderId));
+    const intervalId = window.setInterval(() => {
+      trackedOrderIds.forEach((orderId) => void refreshStatus(orderId));
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [trackedOrderIds]);
 
   const categories = useMemo(
     () => ["All", ...new Set(catalog.map((item) => item.category))],
@@ -156,33 +206,23 @@ export default function AIChat() {
         },
         "Could not confirm your order."
       );
-      if (data.confirmed !== true) {
-        throw new Error(data.error || "The backend did not confirm the order.");
+      if (data.approved !== true || data.order?.status !== "AWAITING_SHOPKEEPER") {
+        throw new Error(data.error || "The backend did not record customer approval.");
       }
 
       const order = data.order || {};
-      const rewardPoints = data.kiranacircle_rewards?.customer_points_earned ?? 0;
-      const whatsappStatus = data.whatsapp_notification?.status;
-      const whatsappMessage =
-        whatsappStatus === "simulated"
-          ? "WhatsApp notification: simulated; no message was sent."
-          : whatsappStatus === "sent"
-          ? "WhatsApp notification: Meta accepted the send request."
-          : whatsappStatus === "skipped_opt_out"
-          ? "WhatsApp notification: not sent because opt-in is missing."
-          : whatsappStatus === "uncertain"
-          ? "WhatsApp notification: outcome uncertain; it will not be retried automatically."
-          : whatsappStatus === "failed" || whatsappStatus === "unavailable"
-          ? "WhatsApp notification: not sent."
-          : "WhatsApp notification status unavailable.";
-
       setMessages((current) => [
         ...current,
         {
           role: "assistant",
-          text: `Order confirmed: ${order.id || pendingApproval.orderId}. Final amount ${Number(order.total || 0).toFixed(2)} INR. Reward points earned: ${rewardPoints}. ${whatsappMessage}`,
+          text: `Your approval for order ${order.id || pendingApproval.orderId} is recorded. It is awaiting shopkeeper acceptance. Stock and rewards will only be updated after acceptance.`,
         },
       ]);
+      setTrackedOrderIds((current) =>
+        current.includes(pendingApproval.orderId)
+          ? current
+          : [...current, pendingApproval.orderId]
+      );
       setPendingApproval(null);
     } catch (error) {
       setApprovalError(error.message || "Could not confirm your order.");
@@ -504,8 +544,8 @@ export default function AIChat() {
                   <span>₹{Number(pendingApproval.order.total || 0).toFixed(2)}</span>
                 </p>
                 <p className="mt-3 text-xs leading-5 text-[#D0CEBF]">
-                  Your order will be placed only if you approve. Cancel leaves
-                  this draft pending and unconfirmed.
+                  Customer approval sends this order to the shopkeeper for a
+                  decision. Stock and rewards change only after acceptance.
                 </p>
                 {approvalError && (
                   <p role="alert" className="mt-3 text-xs text-red-200">

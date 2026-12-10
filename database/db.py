@@ -42,6 +42,8 @@ def _ensure_order_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE orders ADD COLUMN discount REAL NOT NULL DEFAULT 0")
     if "points_redeemed" not in cols:
         conn.execute("ALTER TABLE orders ADD COLUMN points_redeemed INTEGER NOT NULL DEFAULT 0")
+    if "customer_approved_at" not in cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN customer_approved_at TEXT")
 
 
 def _ensure_whatsapp_schema(conn: sqlite3.Connection) -> None:
@@ -52,10 +54,25 @@ def _ensure_whatsapp_schema(conn: sqlite3.Connection) -> None:
             "CHECK (whatsapp_opt_in IN (0, 1))"
         )
 
+    existing_columns = conn.execute(
+        "PRAGMA table_info(whatsapp_notifications)"
+    ).fetchall()
+    existing_column_names = {row["name"] for row in existing_columns}
+    primary_key = {row["name"]: row["pk"] for row in existing_columns if row["pk"]}
+    needs_migration = bool(existing_columns) and (
+        primary_key != {"order_id": 1, "event_type": 2}
+        or "event_type" not in existing_column_names
+    )
+    if needs_migration:
+        conn.execute(
+            "ALTER TABLE whatsapp_notifications RENAME TO whatsapp_notifications_legacy"
+        )
+
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS whatsapp_notifications (
-            order_id TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
             status TEXT NOT NULL CHECK (
                 status IN ('simulated', 'skipped_opt_out', 'sending', 'sent', 'failed', 'uncertain')
             ),
@@ -64,10 +81,38 @@ def _ensure_whatsapp_schema(conn: sqlite3.Connection) -> None:
             error_code TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (order_id, event_type),
             FOREIGN KEY (order_id) REFERENCES orders(id)
         )
         """
     )
+
+    if needs_migration:
+        if "event_type" in existing_column_names:
+            conn.execute(
+                """
+                INSERT INTO whatsapp_notifications (
+                    order_id, event_type, status, mode, provider_message_id, error_code,
+                    created_at, updated_at
+                )
+                SELECT order_id, event_type, status, mode, provider_message_id, error_code,
+                       created_at, updated_at
+                FROM whatsapp_notifications_legacy
+                """
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO whatsapp_notifications (
+                    order_id, event_type, status, mode, provider_message_id, error_code,
+                    created_at, updated_at
+                )
+                SELECT order_id, 'ORDER_CONFIRMED', status, mode, provider_message_id, error_code,
+                       created_at, updated_at
+                FROM whatsapp_notifications_legacy
+                """
+            )
+        conn.execute("DROP TABLE whatsapp_notifications_legacy")
 
 
 def ensure_whatsapp_schema() -> None:

@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 import sys
 import uuid
@@ -18,7 +19,9 @@ from database.db import (
     SHOPKEEPER_POINTS_PER_ORDER,
     get_connection,
 )
+from services.whatsapp_service import notify_confirmed_order
 
+logger = logging.getLogger(__name__)
 mcp = MCPServer("Kirana Billing Server")
 
 
@@ -145,7 +148,8 @@ def _ensure_reward_account(conn: sqlite3.Connection, owner_type: str, owner_id: 
 def _get_order_snapshot(conn: sqlite3.Connection, order_id: str) -> dict[str, Any] | None:
     order_row = conn.execute(
         """
-        SELECT id, customer_id, subtotal, discount, points_redeemed, total, status, created_at
+        SELECT id, customer_id, subtotal, discount, points_redeemed, total, status,
+               created_at, customer_approved_at
         FROM orders
         WHERE id = ?
         """,
@@ -395,15 +399,14 @@ def redeem_points(order_id: str, points_to_redeem: int = REDEMPTION_POINTS) -> d
 
 @mcp.tool()
 def confirm_order(order_id: str, customer_approved: bool = False) -> dict[str, Any]:
-    """Confirm a PENDING order ONLY with explicit customer_approved=True.
+    """Record explicit customer approval and move a PENDING order to AWAITING_SHOPKEEPER.
 
-    Atomically deducts inventory, prevents negative stock and duplicate confirmation,
-    and credits KiranaCircle points to both customer and shopkeeper.
+    This step does not deduct inventory or award points. Repeated approval is idempotent.
     """
     if customer_approved is not True:
         return {
-            "confirmed": False,
-            "error": "Explicit customer approval (customer_approved=True) is required before confirming an order.",
+            "approved": False,
+            "error": "Explicit customer approval (customer_approved=True) is required.",
         }
 
     conn = get_connection()
@@ -414,28 +417,92 @@ def confirm_order(order_id: str, customer_approved: bool = False) -> dict[str, A
         order = _get_order_snapshot(conn, order_id.strip())
         if order is None:
             conn.execute("ROLLBACK")
-            return {"confirmed": False, "error": f"Order '{order_id}' not found."}
+            return {"approved": False, "error": f"Order '{order_id}' not found."}
 
-        if order["status"] == "CONFIRMED":
-            conn.execute("ROLLBACK")
+        if order["status"] in {"AWAITING_SHOPKEEPER", "CONFIRMED"}:
+            conn.execute("COMMIT")
             return {
-                "confirmed": False,
+                "approved": True,
+                "awaiting_shopkeeper": order["status"] == "AWAITING_SHOPKEEPER",
                 "duplicate": True,
-                "error": f"Order '{order_id}' is already confirmed. Duplicate confirmation and reward credit prevented.",
+                "order": order,
             }
 
         if order["status"] != "PENDING":
             conn.execute("ROLLBACK")
             return {
-                "confirmed": False,
-                "error": f"Cannot confirm order '{order_id}' with status '{order['status']}'.",
+                "approved": False,
+                "invalid_transition": True,
+                "error": f"Cannot approve order '{order_id}' with status '{order['status']}'.",
             }
 
+        status_cur = conn.execute(
+            """
+            UPDATE orders
+            SET status = 'AWAITING_SHOPKEEPER', customer_approved_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND status = 'PENDING'
+            """,
+            (order["id"],),
+        )
+        if status_cur.rowcount != 1:
+            conn.execute("ROLLBACK")
+            return {
+                "approved": False,
+                "error": f"Order '{order_id}' could not be transitioned to AWAITING_SHOPKEEPER.",
+            }
+
+        approved_order = _get_order_snapshot(conn, order["id"])
+        conn.execute("COMMIT")
+        return {
+            "approved": True,
+            "awaiting_shopkeeper": True,
+            "duplicate": False,
+            "order": approved_order,
+        }
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return {"approved": False, "error": f"Failed to record customer approval: {exc}"}
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+async def accept_order(order_id: str) -> dict[str, Any]:
+    """Accept an AWAITING_SHOPKEEPER order, deduct stock, and award rewards atomically."""
+    conn = get_connection()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+
+        order = _get_order_snapshot(conn, order_id.strip())
+        if order is None:
+            conn.execute("ROLLBACK")
+            return {"accepted": False, "error": f"Order '{order_id}' not found."}
+
+        if order["status"] == "CONFIRMED":
+            conn.execute("ROLLBACK")
+            return {
+                "accepted": False,
+                "duplicate": True,
+                "error": f"Order '{order_id}' is already confirmed.",
+            }
+        if order["status"] != "AWAITING_SHOPKEEPER":
+            conn.execute("ROLLBACK")
+            return {
+                "accepted": False,
+                "invalid_transition": True,
+                "error": (
+                    f"Cannot accept order '{order_id}' with status '{order['status']}'. "
+                    "Customer approval is required first."
+                ),
+            }
         if not order["items"]:
             conn.execute("ROLLBACK")
-            return {"confirmed": False, "error": f"Order '{order_id}' has no items."}
+            return {"accepted": False, "error": f"Order '{order_id}' has no items."}
 
-        # Atomic inventory deduction with stock >= quantity guard
         deducted_items: list[dict[str, Any]] = []
         for item in order["items"]:
             cur = conn.execute(
@@ -453,9 +520,9 @@ def confirm_order(order_id: str, customer_approved: bool = False) -> dict[str, A
                 avail = int(prod["stock"]) if prod else 0
                 conn.execute("ROLLBACK")
                 return {
-                    "confirmed": False,
+                    "accepted": False,
                     "error": (
-                        f"Insufficient stock for '{item['product_name']}' during confirmation: "
+                        f"Insufficient stock for '{item['product_name']}' during acceptance: "
                         f"requested {item['quantity']}, available {avail}."
                     ),
                 }
@@ -472,14 +539,14 @@ def confirm_order(order_id: str, customer_approved: bool = False) -> dict[str, A
             )
 
         status_cur = conn.execute(
-            "UPDATE orders SET status = 'CONFIRMED' WHERE id = ? AND status = 'PENDING'",
+            "UPDATE orders SET status = 'CONFIRMED' WHERE id = ? AND status = 'AWAITING_SHOPKEEPER'",
             (order["id"],),
         )
         if status_cur.rowcount != 1:
             conn.execute("ROLLBACK")
-            return {"confirmed": False, "error": f"Order '{order_id}' could not be transitioned to CONFIRMED."}
+            return {"accepted": False, "error": f"Order '{order_id}' could not be accepted."}
 
-        # Dual-sided KiranaCircle rewards
+        # Dual-sided KiranaCircle rewards are committed with the stock deduction.
         final_total = float(order["total"])
         cust_points_earned = int(final_total // 100) * CUSTOMER_POINTS_PER_100
         cust_acct_id = _ensure_reward_account(conn, "CUSTOMER", order["customer_id"])
@@ -525,34 +592,99 @@ def confirm_order(order_id: str, customer_approved: bool = False) -> dict[str, A
         cust_bal = conn.execute("SELECT points FROM reward_accounts WHERE id = ?", (cust_acct_id,)).fetchone()
         shop_bal = conn.execute("SELECT points FROM reward_accounts WHERE id = ?", (shop_acct_id,)).fetchone()
         confirmed_order = _get_order_snapshot(conn, order["id"])
+        rewards = {
+            "customer_id": order["customer_id"],
+            "customer_points_earned": cust_points_earned,
+            "customer_total_points": int(cust_bal["points"]),
+            "shopkeeper_id": SHOPKEEPER_ID,
+            "shopkeeper_points_earned": SHOPKEEPER_POINTS_PER_ORDER,
+            "shopkeeper_total_points": int(shop_bal["points"]),
+        }
 
         conn.execute("COMMIT")
 
+        try:
+            notification = await notify_confirmed_order(
+                {
+                    "confirmed": True,
+                    "order": confirmed_order,
+                    "kiranacircle_rewards": rewards,
+                }
+            )
+        except Exception:
+            logger.exception(
+                "WhatsApp notification processing failed for confirmed order %s",
+                order["id"],
+            )
+            notification = {"status": "unavailable", "simulated": False}
+
         return {
+            "accepted": True,
             "confirmed": True,
             "order": confirmed_order,
             "inventory_deducted": deducted_items,
-            "kiranacircle_rewards": {
-                "customer_id": order["customer_id"],
-                "customer_points_earned": cust_points_earned,
-                "customer_total_points": int(cust_bal["points"]),
-                "shopkeeper_id": SHOPKEEPER_ID,
-                "shopkeeper_points_earned": SHOPKEEPER_POINTS_PER_ORDER,
-                "shopkeeper_total_points": int(shop_bal["points"]),
-            },
+            "kiranacircle_rewards": rewards,
+            "whatsapp_notification": notification,
         }
     except sqlite3.IntegrityError as exc:
         try:
             conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
-        return {"confirmed": False, "error": f"Duplicate reward/order integrity violation: {exc}"}
+        return {"accepted": False, "error": f"Duplicate reward/order integrity violation: {exc}"}
     except Exception as exc:
         try:
             conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
-        return {"confirmed": False, "error": f"Failed to confirm order: {exc}"}
+        return {"accepted": False, "error": f"Failed to accept order: {exc}"}
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def reject_order(order_id: str) -> dict[str, Any]:
+    """Reject an AWAITING_SHOPKEEPER order without deducting stock or awarding rewards."""
+    conn = get_connection()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        order = _get_order_snapshot(conn, order_id.strip())
+        if order is None:
+            conn.execute("ROLLBACK")
+            return {"rejected": False, "error": f"Order '{order_id}' not found."}
+        if order["status"] == "REJECTED":
+            conn.execute("ROLLBACK")
+            return {
+                "rejected": False,
+                "duplicate": True,
+                "error": f"Order '{order_id}' is already rejected.",
+            }
+        if order["status"] != "AWAITING_SHOPKEEPER":
+            conn.execute("ROLLBACK")
+            return {
+                "rejected": False,
+                "invalid_transition": True,
+                "error": f"Cannot reject order '{order_id}' with status '{order['status']}'.",
+            }
+
+        status_cur = conn.execute(
+            "UPDATE orders SET status = 'REJECTED' WHERE id = ? AND status = 'AWAITING_SHOPKEEPER'",
+            (order["id"],),
+        )
+        if status_cur.rowcount != 1:
+            conn.execute("ROLLBACK")
+            return {"rejected": False, "error": f"Order '{order_id}' could not be rejected."}
+
+        rejected_order = _get_order_snapshot(conn, order["id"])
+        conn.execute("COMMIT")
+        return {"rejected": True, "order": rejected_order}
+    except Exception as exc:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        return {"rejected": False, "error": f"Failed to reject order: {exc}"}
     finally:
         conn.close()
 

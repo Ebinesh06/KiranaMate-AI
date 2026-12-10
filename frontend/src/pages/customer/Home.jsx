@@ -36,24 +36,6 @@ function formatCurrency(amount) {
   return `₹${Number(amount || 0).toFixed(2)}`;
 }
 
-function getWhatsAppStatusLabel(notification) {
-  switch (notification?.status) {
-    case "simulated":
-      return "Simulated (demo mode) — no WhatsApp message was sent.";
-    case "sent":
-      return "Meta accepted the WhatsApp send request.";
-    case "skipped_opt_out":
-      return "Not sent — WhatsApp opt-in is required.";
-    case "uncertain":
-      return "Outcome uncertain — the request will not be retried automatically.";
-    case "failed":
-    case "unavailable":
-      return "Not sent — the notification could not be completed.";
-    default:
-      return "WhatsApp notification status unavailable.";
-  }
-}
-
 export default function Home() {
   const {
     cart,
@@ -79,6 +61,7 @@ export default function Home() {
   const [pendingOrderInfo, setPendingOrderInfo] = useState(null);
   const [pendingCartKey, setPendingCartKey] = useState("");
   const [orderSuccess, setOrderSuccess] = useState(null);
+  const [orderStatusError, setOrderStatusError] = useState("");
   const checkoutInProgress = useRef(false);
 
   useEffect(() => {
@@ -115,6 +98,49 @@ export default function Home() {
     loadCatalog();
     return () => controller.abort();
   }, [catalogRefresh]);
+
+  useEffect(() => {
+    const orderId = orderSuccess?.orderId;
+    if (!orderId || ["CONFIRMED", "REJECTED"].includes(orderSuccess.status)) {
+      return undefined;
+    }
+
+    let active = true;
+    let fetching = false;
+    const refreshStatus = async () => {
+      if (fetching) return;
+      fetching = true;
+      try {
+        const data = await apiRequest(
+          `/api/order/${encodeURIComponent(orderId)}`,
+          { cache: "no-store" },
+          "Could not refresh order status."
+        );
+        const status = data.order?.status;
+        if (active && status) {
+          setOrderSuccess((current) =>
+            current?.orderId === orderId && current.status !== status
+              ? { ...current, status }
+              : current
+          );
+          setOrderStatusError("");
+        }
+      } catch (error) {
+        if (active) {
+          setOrderStatusError(error.message || "Could not refresh order status.");
+        }
+      } finally {
+        fetching = false;
+      }
+    };
+
+    void refreshStatus();
+    const intervalId = window.setInterval(refreshStatus, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [orderSuccess?.orderId, orderSuccess?.status]);
 
   const categories = [
     "All",
@@ -219,19 +245,17 @@ export default function Home() {
         },
         "Could not confirm your order."
       );
-      if (data.confirmed !== true) {
-        throw new Error(data.error || "The backend did not confirm this order.");
+      if (data.approved !== true || data.order?.status !== "AWAITING_SHOPKEEPER") {
+        throw new Error(data.error || "The backend did not record customer approval.");
       }
 
       const confirmedOrder = data.order || {};
       setOrderSuccess({
         orderId: confirmedOrder.id || pendingOrderInfo.order_id,
         total: confirmedOrder.total ?? pendingOrderInfo.pending_order.total,
-        pointsEarned: data.kiranacircle_rewards?.customer_points_earned ?? 0,
-        whatsappNotification: data.whatsapp_notification || {
-          status: "unavailable",
-        },
+        status: confirmedOrder.status || "AWAITING_SHOPKEEPER",
       });
+      setOrderStatusError("");
       clearCart();
       setPendingOrderInfo(null);
       setPendingCartKey("");
@@ -858,11 +882,24 @@ export default function Home() {
                   </div>
 
                   <h3 className="font-serif text-2xl text-[#2C361D]">
-                    Order confirmed!
+                    {orderSuccess.status === "REJECTED"
+                      ? "Order rejected"
+                      : orderSuccess.status === "CONFIRMED"
+                      ? "Order confirmed!"
+                      : "Awaiting shopkeeper"}
                   </h3>
                   <p className="mt-2 text-sm text-[#777766]">
-                    Thank you for shopping with NEARLY.
+                    {orderSuccess.status === "REJECTED"
+                      ? "The shopkeeper rejected this order. Your stock and rewards were not changed."
+                      : orderSuccess.status === "CONFIRMED"
+                      ? "The shopkeeper accepted your order. Thank you for shopping with NEARLY."
+                      : "Your approval is recorded. The shopkeeper must accept the order before stock or rewards are updated."}
                   </p>
+                  {orderStatusError && (
+                    <p role="alert" className="mt-3 text-xs text-[#965132]">
+                      {orderStatusError} Status will be checked again automatically.
+                    </p>
+                  )}
 
                   <div className="mt-6 w-full space-y-3 rounded-2xl border border-[#CDB694] bg-white/50 p-5 text-left">
                     <div className="flex justify-between gap-4 text-sm">
@@ -878,14 +915,10 @@ export default function Home() {
                       </span>
                     </div>
                     <div className="flex justify-between gap-4 text-sm">
-                      <span className="text-[#777766]">Reward points earned</span>
+                      <span className="text-[#777766]">Status</span>
                       <span className="font-semibold text-[#2C361D]">
-                        {orderSuccess.pointsEarned}
+                        {orderSuccess.status}
                       </span>
-                    </div>
-                    <div className="border-t border-[#CDB694]/60 pt-3 text-sm text-[#777766]">
-                      WhatsApp:{" "}
-                      {getWhatsAppStatusLabel(orderSuccess.whatsappNotification)}
                     </div>
                   </div>
                 </div>

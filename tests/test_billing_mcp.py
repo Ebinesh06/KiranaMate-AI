@@ -9,7 +9,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from database.db import get_connection
+from database.db import DB_PATH, get_connection
 
 
 def _extract_payload(call_result) -> dict:
@@ -40,6 +40,7 @@ async def main() -> None:
         command=sys.executable,
         args=["-m", "servers.billing_server"],
         cwd=str(ROOT_DIR),
+        env={"DATABASE_PATH": str(DB_PATH), "WHATSAPP_MODE": "demo"},
     )
 
     created_order_id = None
@@ -49,12 +50,14 @@ async def main() -> None:
             tool_names = sorted(t.name for t in tools_result.tools)
             print("Discovered Billing MCP tools:", tool_names)
             assert tool_names == [
+                "accept_order",
                 "calculate_order_total",
                 "confirm_order",
                 "create_pending_order",
                 "get_order_status",
                 "get_shopkeeper_rewards",
                 "redeem_points",
+                "reject_order",
             ]
 
             # 1. Calculate total (2x Rice 1kg = 130, 1x Milk 1L = 32 -> 162)
@@ -108,7 +111,7 @@ async def main() -> None:
             unapproved = _extract_payload(
                 await client.call_tool("confirm_order", {"order_id": created_order_id, "customer_approved": False})
             )
-            assert unapproved["confirmed"] is False
+            assert unapproved["approved"] is False
 
             # 5. Redeem 100 points for ₹10 discount (162 -> 152)
             redeemed = _extract_payload(
@@ -129,30 +132,60 @@ async def main() -> None:
             )
             assert dup_redeem["redeemed"] is False
 
-            # 7. Confirm order with explicit approval (earns 5 pts on ₹152, +1 shopkeeper pt)
-            confirmed = _extract_payload(
+            # 7. Customer approval waits for the shopkeeper without finalizing stock or rewards.
+            approved = _extract_payload(
                 await client.call_tool(
                     "confirm_order", {"order_id": created_order_id, "customer_approved": True}
                 )
             )
-            print("confirm_order:", json.dumps(confirmed, indent=2))
-            assert confirmed["confirmed"] is True
-            assert confirmed["order"]["status"] == "CONFIRMED"
-            assert confirmed["kiranacircle_rewards"]["customer_points_earned"] == 5
-            assert confirmed["kiranacircle_rewards"]["customer_total_points"] == orig_cust_pts - 100 + 5
-            assert confirmed["kiranacircle_rewards"]["shopkeeper_points_earned"] == 1
-            assert confirmed["kiranacircle_rewards"]["shopkeeper_total_points"] == orig_shop_pts + 1
+            print("confirm_order:", json.dumps(approved, indent=2))
+            assert approved["approved"] is True
+            assert approved["order"]["status"] == "AWAITING_SHOPKEEPER"
+            with get_connection() as conn:
+                assert conn.execute(
+                    "SELECT stock FROM products WHERE name='Rice 1kg'"
+                ).fetchone()["stock"] == orig_rice
+                assert conn.execute(
+                    "SELECT stock FROM products WHERE name='Milk 1L'"
+                ).fetchone()["stock"] == orig_milk
+                assert conn.execute(
+                    "SELECT points FROM reward_accounts WHERE owner_type='CUSTOMER' AND owner_id='C001'"
+                ).fetchone()["points"] == orig_cust_pts - 100
+                assert conn.execute(
+                    "SELECT points FROM reward_accounts WHERE owner_type='SHOPKEEPER' AND owner_id='S001'"
+                ).fetchone()["points"] == orig_shop_pts
 
-            # 8. Prevent duplicate confirmation and duplicate reward credit
-            dup_confirm = _extract_payload(
+            # 8. Repeated customer approval is idempotent.
+            dup_approval = _extract_payload(
                 await client.call_tool(
                     "confirm_order", {"order_id": created_order_id, "customer_approved": True}
                 )
             )
-            assert dup_confirm["confirmed"] is False
-            assert dup_confirm.get("duplicate") is True
+            assert dup_approval["approved"] is True
+            assert dup_approval.get("duplicate") is True
 
-            # 9. Verify stock was deducted atomically
+            # 9. Shopkeeper acceptance finalizes exactly once.
+            accepted = _extract_payload(
+                await client.call_tool("accept_order", {"order_id": created_order_id})
+            )
+            assert accepted["accepted"] is True
+            assert accepted["order"]["status"] == "CONFIRMED"
+            assert accepted["kiranacircle_rewards"]["customer_points_earned"] == 5
+            assert accepted["kiranacircle_rewards"]["customer_total_points"] == orig_cust_pts - 100 + 5
+            assert accepted["kiranacircle_rewards"]["shopkeeper_points_earned"] == 1
+            assert accepted["kiranacircle_rewards"]["shopkeeper_total_points"] == orig_shop_pts + 1
+            assert accepted["whatsapp_notification"] == {
+                "status": "simulated",
+                "simulated": True,
+            }
+
+            dup_acceptance = _extract_payload(
+                await client.call_tool("accept_order", {"order_id": created_order_id})
+            )
+            assert dup_acceptance["accepted"] is False
+            assert dup_acceptance.get("duplicate") is True
+
+            # 10. Verify stock was deducted atomically once.
             with get_connection() as conn:
                 rice_after = conn.execute("SELECT stock FROM products WHERE name='Rice 1kg'").fetchone()["stock"]
                 milk_after = conn.execute("SELECT stock FROM products WHERE name='Milk 1L'").fetchone()["stock"]
@@ -168,6 +201,10 @@ async def main() -> None:
         # Clean up test order so database returns to pristine seeded state
         if created_order_id:
             with get_connection() as conn:
+                conn.execute(
+                    "DELETE FROM whatsapp_notifications WHERE order_id = ?",
+                    (created_order_id,),
+                )
                 conn.execute("DELETE FROM reward_transactions WHERE order_id = ?", (created_order_id,))
                 conn.execute("DELETE FROM order_items WHERE order_id = ?", (created_order_id,))
                 conn.execute("DELETE FROM orders WHERE id = ?", (created_order_id,))

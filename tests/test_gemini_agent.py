@@ -47,6 +47,8 @@ class FakeMCPHub:
             "check_availability": "inventory",
             "create_pending_order": "billing",
             "confirm_order": "billing",
+            "accept_order": "billing",
+            "reject_order": "billing",
         }
         self.results = results or {}
         self.calls = []
@@ -111,6 +113,30 @@ class FakeMCPHub:
                 "function": {
                     "name": "confirm_order",
                     "description": "Confirm an order.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                        "required": ["order_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "accept_order",
+                    "description": "Accept an order.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                        "required": ["order_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "reject_order",
+                    "description": "Reject an order.",
                     "parameters": {
                         "type": "object",
                         "properties": {"order_id": {"type": "string"}},
@@ -249,6 +275,8 @@ class GeminiAgentTests(IsolatedAsyncioTestCase):
             "confirm_order",
             [declaration.name for declaration in declarations],
         )
+        self.assertNotIn("accept_order", [declaration.name for declaration in declarations])
+        self.assertNotIn("reject_order", [declaration.name for declaration in declarations])
         self.assertEqual(
             [name for name, _ in hub.calls],
             ["check_availability", "create_pending_order"],
