@@ -11,6 +11,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from database.db import get_connection
 from main import app
+from services.agent import get_active_ai_config
 
 
 async def main() -> None:
@@ -37,7 +38,9 @@ async def main() -> None:
             r = await client.get("/api/health")
             assert r.status_code == 200, r.text
             assert r.json()["status"] == "ok"
-            assert r.json()["ai_model"] == "qwen3:4b"
+            provider, model = get_active_ai_config()
+            assert r.json()["ai_provider"] == provider
+            assert r.json()["ai_model"] == model
             print("PASS GET /api/health")
 
             # 2. CORS check for http://localhost:5173

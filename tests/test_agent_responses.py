@@ -71,6 +71,7 @@ class OrderAgentResponseTests(IsolatedAsyncioTestCase):
         chat = AsyncMock(side_effect=responses)
         client = SimpleNamespace(chat=chat)
         with (
+            patch.dict("os.environ", {"AI_PROVIDER": "ollama"}),
             patch.object(agent.ollama, "AsyncClient", return_value=client),
             patch.object(agent, "KiranaMCPHub", return_value=hub),
         ):

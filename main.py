@@ -5,7 +5,7 @@ from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from services.agent import run_order_agent
+from services.agent import get_active_ai_config, run_order_agent
 from services.mcp_hub import KiranaMCPHub, call_single_mcp_tool
 from services.whatsapp_service import notify_confirmed_order
 
@@ -49,10 +49,12 @@ class RedeemPointsRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
+    provider, model = get_active_ai_config()
     return {
         "status": "ok",
         "service": "Kirana Store Agent",
-        "ai_model": "qwen3:4b",
+        "ai_provider": provider,
+        "ai_model": model,
     }
 
 
