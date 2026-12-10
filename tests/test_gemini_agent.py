@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
+from google.genai.errors import ServerError
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -276,6 +278,25 @@ class GeminiAgentTests(IsolatedAsyncioTestCase):
                 await self._run_gemini(error=RuntimeError(TEST_API_KEY))
 
         self.assertTrue(all(TEST_API_KEY not in entry for entry in captured.output))
+
+    async def test_sdk_server_error_logs_status_and_redacted_provider_message(self):
+        error = ServerError(
+            503,
+            {"error": {"message": f"Temporary outage; key={TEST_API_KEY}"}},
+        )
+
+        with self.assertLogs(agent.logger, level="ERROR") as captured:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Gemini API request failed \\(ServerError\\)",
+            ):
+                await self._run_gemini(error=error)
+
+        log_entry = "\n".join(captured.output)
+        self.assertIn("error_type=ServerError", log_entry)
+        self.assertIn("status_code=503", log_entry)
+        self.assertIn("Temporary outage", log_entry)
+        self.assertNotIn(TEST_API_KEY, log_entry)
 
     async def test_ollama_provider_selection_remains_available(self):
         hub = FakeMCPHub()

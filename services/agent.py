@@ -8,6 +8,7 @@ from typing import Any
 import ollama
 from dotenv import load_dotenv
 from google import genai
+from google.genai.errors import APIError
 from google.genai import types
 
 from services.mcp_hub import KiranaMCPHub
@@ -18,6 +19,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 OLLAMA_MODEL_NAME = "qwen3:4b"
+
+
+def _safe_gemini_error_message(exc: Exception) -> str:
+    if not isinstance(exc, APIError) or not isinstance(exc.message, str):
+        return "No safe provider message available."
+
+    message = exc.message
+    for name, value in os.environ.items():
+        if value and any(
+            marker in name.upper()
+            for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
+        ):
+            message = message.replace(value, "[REDACTED]")
+
+    message = re.sub(
+        r"(?i)(authorization|x-api-key|api-key)\s*[:=]\s*[^,\s]+",
+        r"\1=[REDACTED]",
+        message,
+    )
+    message = re.sub(r"[\r\n\t]+", " ", message)
+    return message[:500] or "No safe provider message available."
 
 
 def get_active_ai_config() -> tuple[str, str]:
@@ -543,11 +565,22 @@ async def _run_gemini_agent(
                         config=config,
                     )
                 except Exception as exc:
+                    status_code = getattr(exc, "code", None)
+                    if not isinstance(status_code, int):
+                        status_code = getattr(exc, "status_code", None)
+                    if not isinstance(status_code, int):
+                        response_object = getattr(exc, "response", None)
+                        status_code = getattr(response_object, "status_code", None)
+                    if not isinstance(status_code, int):
+                        status_code = None
                     logger.error(
-                        "Gemini request failed model=%s turn=%d error_type=%s",
+                        "Gemini request failed model=%s turn=%d error_type=%s "
+                        "status_code=%s message=%s",
                         model,
                         turn_number,
                         type(exc).__name__,
+                        status_code,
+                        _safe_gemini_error_message(exc),
                     )
                     raise RuntimeError(
                         f"Gemini API request failed ({type(exc).__name__})."
